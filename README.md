@@ -1,0 +1,1 @@
+# jsm-assistente-release
