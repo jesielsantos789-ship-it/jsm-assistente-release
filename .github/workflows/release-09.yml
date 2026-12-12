@@ -1,0 +1,127 @@
+name: Assinatura protegida JSM 0.9
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-09.yml']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publicar APK assinado (false = testar apenas a proteção)'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-assistant-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Verificar ambiente protegido
+        run: echo "Ambiente release autorizado. Nenhuma chave foi lida neste passo."
+
+      - name: Obter e validar APK compilado sem chave
+        if: github.event_name == 'push' || inputs.publish
+        shell: bash
+        env:
+          SOURCE_TOKEN: ${{ secrets.JSM_SOURCE_ACTIONS_READ }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SOURCE_TOKEN"
+          dir="$RUNNER_TEMP/jsm-release"
+          mkdir -p "$dir"
+          printf 'header = "Authorization: Bearer %s"\n' "$SOURCE_TOKEN" | \
+            curl --config - --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' --max-time 120 \
+              -H 'Accept: application/vnd.github+json' \
+              -o "$dir/artifact.zip" \
+              'https://api.github.com/repos/jesielsantos789-ship-it/entregas-jsm/actions/artifacts/16602261740/zip'
+          unset SOURCE_TOKEN
+          printf '%s  %s\n' 'a57d7afda809f502629e476fd2c60a22d7e290dd033f30f345b63ef7f2778239' "$dir/artifact.zip" | sha256sum -c -
+          python3 - "$dir" <<'PY'
+          import pathlib, sys, zipfile
+          p = pathlib.Path(sys.argv[1])
+          expected = {'assistant-unsigned.apk', 'SHA256SUMS', 'COMMIT'}
+          with zipfile.ZipFile(p / 'artifact.zip') as z:
+              entries = z.infolist()
+              assert len(entries) == len(expected)
+              assert {e.filename for e in entries} == expected
+              for e in entries:
+                  assert e.file_size <= 25 * 1024 * 1024
+                  (p / e.filename).write_bytes(z.read(e))
+          assert (p / 'COMMIT').read_text().strip() == 'db954792e32818b33db250e674d2fb387603ebdf'
+          import hashlib, re
+          line = (p / 'SHA256SUMS').read_text().strip()
+          assert re.fullmatch(r'[0-9a-f]{64}  assistant-unsigned\.apk', line)
+          assert hashlib.sha256((p / 'assistant-unsigned.apk').read_bytes()).hexdigest() == line.split()[0]
+          PY
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test -x "$tools/apksigner"
+          test -x "$tools/zipalign"
+          package=$("$tools/aapt" dump badging "$dir/assistant-unsigned.apk")
+          grep -q "name='br.com.jsm.assistentejt' versionCode='9' versionName='0.9'" <<< "$package"
+          if "$tools/apksigner" verify "$dir/assistant-unsigned.apk" >/dev/null 2>&1; then
+            echo 'APK de entrada inesperadamente assinado'; exit 1
+          fi
+          "$tools/zipalign" -f 4 "$dir/assistant-unsigned.apk" "$dir/aligned.apk"
+
+      - name: Assinar e conferir certificado permanente
+        if: github.event_name == 'push' || inputs.publish
+        shell: bash
+        env:
+          JSM_ASSISTANT_KEY_B64: ${{ secrets.JSM_ASSISTANT_KEY_B64 }}
+          JSM_ASSISTANT_KEY_PASSWORD: ${{ secrets.JSM_ASSISTANT_KEY_PASSWORD }}
+          CERT_SHA256: ${{ vars.JSM_ASSISTANT_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/jsm-release"
+          key="$dir/signing.p12"
+          trap 'rm -f "$key"' EXIT
+          test -n "$JSM_ASSISTANT_KEY_B64"
+          test -n "$JSM_ASSISTANT_KEY_PASSWORD"
+          fingerprint=$(printf '%s' "$CERT_SHA256" | tr -d ' :\r\n' | tr A-F a-f)
+          [[ "$fingerprint" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s' "$JSM_ASSISTANT_KEY_B64" | base64 --decode > "$key"
+          unset JSM_ASSISTANT_KEY_B64
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          out="$dir/JSM-Assistente-0.9.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias jsm-assistente \
+            --ks-pass env:JSM_ASSISTANT_KEY_PASSWORD --key-pass env:JSM_ASSISTANT_KEY_PASSWORD \
+            --out "$out" "$dir/aligned.apk"
+          unset JSM_ASSISTANT_KEY_PASSWORD
+          rm -f "$key"
+          certs=$("$tools/apksigner" verify --verbose --print-certs "$out")
+          grep -Fxq "Signer #1 certificate SHA-256 digest: $fingerprint" <<< "$certs"
+          test "$(grep -c 'certificate SHA-256 digest:' <<< "$certs")" -eq 1
+          "$tools/zipalign" -c 4 "$out"
+          (cd "$dir" && sha256sum JSM-Assistente-0.9.apk > APK-SHA256SUMS)
+          echo 'APK assinado e certificado conferido.'
+
+      - name: Publicar somente os arquivos assinados
+        if: github.event_name == 'push' || inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/jsm-release"
+          gh release create v0.9 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title 'JSM Assistente J&T 0.9' \
+            --notes 'Continuidade da varredura e preparação da carga com autorização única. Validação geográfica e teste físico pendentes.' \
+            "$dir/JSM-Assistente-0.9.apk" "$dir/APK-SHA256SUMS"
+
+      - name: Limpar temporários
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/jsm-release"
