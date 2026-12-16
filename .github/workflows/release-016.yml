@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: jesielsantos789-ship-it/entregas-jsm
-          ref: f315e8422db9aa2f25af10906598b041262b44c0
+          ref: 45827f55b3cea597f3403ed4fb4275cb9152f305
           token: ${{ secrets.JSM_SOURCE_ACTIONS_READ }}
           persist-credentials: false
       - uses: actions/setup-java@v5
